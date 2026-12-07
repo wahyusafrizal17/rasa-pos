@@ -9,8 +9,10 @@ use App\Models\Customer;
 use App\Models\Order;
 use App\Models\OrderItem;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Cache;
 use RuntimeException;
+use Throwable;
 
 class ZohoBooksPush
 {
@@ -36,22 +38,104 @@ class ZohoBooksPush
             $this->resolveContact($order);
         }
 
-        if (! $order->zoho_salesorder_id) {
-            $this->createSalesOrder($order);
-        }
+        $this->withActiveItems($order, function () use ($order) {
+            if (! $order->zoho_salesorder_id) {
+                $this->createSalesOrder($order);
+            }
 
-        if (! $order->zoho_invoice_id) {
-            $this->createInvoice($order);
-        }
+            if (! $order->zoho_invoice_id) {
+                $this->createInvoice($order);
+            }
 
-        // compliment: invoice diskon 100%, tidak ada uang masuk; belum lunas: tercatat piutang di Zoho
-        if ($order->is_compliment || $order->payment_status !== PaymentStatus::Paid) {
+            // compliment: invoice diskon 100%, tidak ada uang masuk; belum lunas: tercatat piutang di Zoho
+            if ($order->is_compliment || $order->payment_status !== PaymentStatus::Paid) {
+                return;
+            }
+
+            if (! $order->zoho_payment_id) {
+                $this->createPayment($order, $this->alignInvoice($order));
+            }
+        });
+    }
+
+    /**
+     * Item yang sudah di-nonaktifkan di Zoho menolak SO/Invoice (code 2006).
+     * Aktifkan sementara, kirim ulang, lalu nonaktifkan lagi.
+     */
+    protected function withActiveItems(Order $order, callable $send): void
+    {
+        try {
+            $send();
+
             return;
+        } catch (Throwable $e) {
+            if ($this->zohoCode($e) !== 2006) {
+                throw $e;
+            }
         }
 
-        if (! $order->zoho_payment_id) {
-            $this->createPayment($order);
+        $reactivated = [];
+        try {
+            foreach ($order->items->pluck('product.zoho_item_id')->filter()->unique() as $itemId) {
+                $item = $this->zoho->get('/books/v3/items/'.$itemId)['item'] ?? [];
+                if (($item['status'] ?? 'active') !== 'active') {
+                    $this->zoho->post('/books/v3/items/'.$itemId.'/active');
+                    $reactivated[] = (string) $itemId;
+                }
+            }
+
+            $send();
+        } finally {
+            foreach ($reactivated as $itemId) {
+                try {
+                    $this->zoho->post('/books/v3/items/'.$itemId.'/inactive');
+                } catch (Throwable) {
+                    // jangan tutupi error kirim order; item tinggal di-nonaktifkan manual
+                }
+            }
         }
+    }
+
+    protected function zohoCode(Throwable $e): ?int
+    {
+        if ($e instanceof RequestException) {
+            $code = $e->response->json('code');
+
+            return $code === null ? null : (int) $code;
+        }
+
+        return preg_match('/"code":(\d+)/', $e->getMessage(), $m) ? (int) $m[1] : null;
+    }
+
+    /**
+     * Invoice lama bisa beda total dengan POS (mis. dibuat saat pajak masih 10% padahal kasir 11%).
+     * Selama belum ada pembayaran, samakan pajak per baris dengan POS. Mengembalikan sisa tagihan invoice.
+     */
+    protected function alignInvoice(Order $order): float
+    {
+        $expected = round((float) $order->grand_total, 2);
+        $invoice = $this->zoho->get('/books/v3/invoices/'.$order->zoho_invoice_id)['invoice'] ?? [];
+        $balance = round((float) ($invoice['balance'] ?? 0), 2);
+
+        if (abs($balance - $expected) < 0.01 || ! empty($invoice['payments'])) {
+            return $balance;
+        }
+
+        $current = array_values($invoice['line_items'] ?? []);
+        $lines = [];
+        foreach ($this->lineItems($order) as $index => $line) {
+            if (isset($current[$index]['line_item_id'])) {
+                $line['line_item_id'] = (string) $current[$index]['line_item_id'];
+            }
+            $lines[] = $line;
+        }
+
+        $updated = $this->zoho->put('/books/v3/invoices/'.$order->zoho_invoice_id, $this->withDiscount($order, [
+            'customer_id' => $this->customerId($order),
+            'line_items' => $lines,
+        ]))['invoice'] ?? [];
+
+        return round((float) ($updated['balance'] ?? $updated['total'] ?? $balance), 2);
     }
 
     public function pending(): void
@@ -221,10 +305,19 @@ class ZohoBooksPush
         $this->zoho->post('/books/v3/invoices/'.$order->zoho_invoice_id.'/status/sent');
     }
 
-    protected function createPayment(Order $order): void
+    protected function createPayment(Order $order, float $balance): void
     {
         $method = $order->payments->sortByDesc('id')->first()?->method ?? PaymentMethod::Cash;
-        $amount = (float) $order->grand_total;
+        $amount = round((float) $order->grand_total, 2);
+
+        if ($amount - $balance > 1) {
+            throw new RuntimeException(sprintf(
+                'Total POS Rp %s beda dengan sisa tagihan invoice Zoho Rp %s, cek invoice %s',
+                number_format($amount, 2, ',', '.'),
+                number_format($balance, 2, ',', '.'),
+                $order->zoho_invoice_id,
+            ));
+        }
 
         $payment = $this->zoho->post('/books/v3/customerpayments', [
             'customer_id' => $this->customerId($order),
@@ -235,7 +328,7 @@ class ZohoBooksPush
             'reference_number' => $order->payments->sortByDesc('id')->first()?->reference ?: $order->order_number,
             'invoices' => [[
                 'invoice_id' => $order->zoho_invoice_id,
-                'amount_applied' => $amount,
+                'amount_applied' => min($amount, $balance),
             ]],
         ])['payment'] ?? [];
 
