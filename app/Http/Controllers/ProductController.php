@@ -65,7 +65,7 @@ class ProductController extends Controller
 
     public function sync(Request $request): RedirectResponse
     {
-        abort_unless($request->user()->hasPermission('products.manage'), 403);
+        abort_unless($request->user()->hasPermission('products.view'), 403);
 
         $probe = Cache::lock(SyncZohoCatalog::LOCK, 1);
         if (! $probe->get()) {

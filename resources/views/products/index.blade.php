@@ -43,7 +43,7 @@
                     <p class="card-header-subtitle">Centang Optional atau Expresso untuk item yang memakainya di kasir.</p>
                 </div>
                 <div class="card-header-actions">
-                    @can('products.manage')
+                    @can('products.view')
                         <form method="POST" action="{{ route('products.sync') }}">
                             @csrf
                             <button type="submit" class="btn-add">
