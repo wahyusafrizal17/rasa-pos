@@ -99,6 +99,7 @@ class ZohoBooksPush
             2006 => 'item di order ini nonaktif atau sudah dihapus di Zoho',
             1002 => 'item tidak ditemukan di Zoho (sudah dihapus permanen)',
             36010 => 'baris invoice tidak cocok dengan item paket (kit) di Sales Order',
+            36013 => 'item di invoice berbeda dengan item di Sales Order asalnya',
             24016 => 'jumlah pembayaran POS lebih besar dari sisa tagihan invoice Zoho',
             57 => 'akses ke Zoho ditolak (token/izin)',
             default => $zohoMessage,
@@ -400,11 +401,12 @@ class ZohoBooksPush
             if (! $soLine) {
                 continue;
             }
-            // invoice wajib memakai item yang sama dengan baris SO-nya (SO bisa memakai item pengganti / kit hasil cocok nama)
-            if (filled($soLine['item_id'] ?? null)) {
-                unset($line['name'], $line['description']);
-                $line = ['item_id' => (string) $soLine['item_id']] + $line;
-            }
+            // invoice wajib memakai item yang sama dengan baris SO-nya (SO bisa memakai item pengganti / kit hasil cocok nama,
+            // atau baris tanpa item); Zoho menolak item yang berbeda (36013)
+            unset($line['item_id'], $line['name'], $line['description']);
+            $line = (filled($soLine['item_id'] ?? null)
+                ? ['item_id' => (string) $soLine['item_id']]
+                : ['name' => (string) ($soLine['name'] ?? ''), 'description' => (string) ($soLine['description'] ?? '')]) + $line;
             $lines[] = $line + ['salesorder_item_id' => (string) $soLine['line_item_id']];
         }
 
