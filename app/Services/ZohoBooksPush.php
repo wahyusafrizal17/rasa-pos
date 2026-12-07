@@ -18,6 +18,14 @@ class ZohoBooksPush
 {
     protected const SENDABLE = [PaymentStatus::Paid, PaymentStatus::Partial, PaymentStatus::Unpaid];
 
+    /** @var array<string, true> item Zoho yang sudah dihapus permanen; dikirim sebagai baris tanpa item_id */
+    protected array $deletedItems = [];
+
+    /** @var array<string, string> item Zoho bermasalah => keterangan, untuk pesan gagal */
+    protected array $itemIssues = [];
+
+    protected string $step = '';
+
     public function __construct(protected ZohoClient $zoho) {}
 
     /** @param  bool  $includeUnpaid  order belum lunas ikut dikirim (SO + Invoice tanpa Payment) */
@@ -33,29 +41,83 @@ class ZohoBooksPush
         }
 
         $order->loadMissing(['items.product', 'outlet', 'payments', 'customer']);
+        $this->deletedItems = [];
+        $this->itemIssues = [];
 
-        if (! $order->zoho_contact_id) {
-            $this->resolveContact($order);
+        try {
+            if (! $order->zoho_contact_id) {
+                $this->step = 'Kontak customer';
+                $this->resolveContact($order);
+            }
+
+            $this->withActiveItems($order, function () use ($order) {
+                if (! $order->zoho_salesorder_id) {
+                    $this->step = 'Sales Order';
+                    $this->createSalesOrder($order);
+                }
+
+                if (! $order->zoho_invoice_id) {
+                    $this->step = 'Invoice';
+                    $this->createInvoice($order);
+                }
+
+                // compliment: invoice diskon 100%, tidak ada uang masuk; belum lunas: tercatat piutang di Zoho
+                if ($order->is_compliment || $order->payment_status !== PaymentStatus::Paid) {
+                    return;
+                }
+
+                if (! $order->zoho_payment_id) {
+                    $this->step = 'Pembayaran';
+                    $this->createPayment($order, $this->alignInvoice($order));
+                }
+            });
+        } catch (Throwable $e) {
+            $message = $this->describeFailure($order, $e);
+            $order->forceFill(['zoho_error' => $message, 'zoho_error_at' => now()])->saveQuietly();
+
+            throw new RuntimeException($message, 0, $e);
         }
 
-        $this->withActiveItems($order, function () use ($order) {
-            if (! $order->zoho_salesorder_id) {
-                $this->createSalesOrder($order);
-            }
+        if ($order->zoho_error) {
+            $order->forceFill(['zoho_error' => null, 'zoho_error_at' => null])->saveQuietly();
+        }
+    }
 
-            if (! $order->zoho_invoice_id) {
-                $this->createInvoice($order);
-            }
+    /** Pesan gagal yang bisa dibaca orang: tahap, penyebab, item yang terlibat, lalu pesan asli Zoho. */
+    protected function describeFailure(Order $order, Throwable $e): string
+    {
+        $code = $this->zohoCode($e);
+        $zohoMessage = $e instanceof RequestException
+            ? (string) ($e->response->json('message') ?? $e->getMessage())
+            : $e->getMessage();
 
-            // compliment: invoice diskon 100%, tidak ada uang masuk; belum lunas: tercatat piutang di Zoho
-            if ($order->is_compliment || $order->payment_status !== PaymentStatus::Paid) {
-                return;
-            }
+        $reason = match ($code) {
+            2006 => 'item di order ini nonaktif atau sudah dihapus di Zoho',
+            1002 => 'item tidak ditemukan di Zoho (sudah dihapus permanen)',
+            24016 => 'jumlah pembayaran POS lebih besar dari sisa tagihan invoice Zoho',
+            57 => 'akses ke Zoho ditolak (token/izin)',
+            default => $zohoMessage,
+        };
 
-            if (! $order->zoho_payment_id) {
-                $this->createPayment($order, $this->alignInvoice($order));
-            }
-        });
+        $names = $order->items->mapWithKeys(fn (OrderItem $item) => [
+            (string) $item->product?->zoho_item_id => sprintf('%s (SKU %s)', $item->product?->name ?? 'Item #'.$item->product_id, $item->product?->sku ?: '-'),
+        ]);
+
+        $items = $this->itemIssues !== []
+            ? collect($this->itemIssues)->map(fn ($issue, $id) => ($names[$id] ?? 'Zoho item '.$id).' – '.$issue)->values()
+            : $names->values();
+
+        $text = sprintf('Gagal di tahap %s: %s.', $this->step ?: 'persiapan', $reason);
+        if ($items->isNotEmpty() && in_array($code, [2006, 1002], true)) {
+            $text .= ' Item: '.$items->implode('; ').'.';
+        } elseif ($items->isNotEmpty()) {
+            $text .= ' Item di order: '.$items->implode('; ').'.';
+        }
+        if ($code !== null) {
+            $text .= sprintf(' [Zoho %d: %s]', $code, $zohoMessage);
+        }
+
+        return $text;
     }
 
     /**
@@ -77,8 +139,22 @@ class ZohoBooksPush
         $reactivated = [];
         try {
             foreach ($order->items->pluck('product.zoho_item_id')->filter()->unique() as $itemId) {
-                $item = $this->zoho->get('/books/v3/items/'.$itemId)['item'] ?? [];
+                $this->step = 'Cek item di Zoho';
+                try {
+                    $item = $this->zoho->get('/books/v3/items/'.$itemId)['item'] ?? [];
+                } catch (Throwable $e) {
+                    $this->itemIssues[(string) $itemId] = 'tidak bisa dicek di Zoho';
+                    // item dihapus permanen di Zoho (code 1002): tidak bisa diaktifkan, kirim sebagai baris biasa
+                    if ($this->zohoCode($e) !== 1002) {
+                        throw $e;
+                    }
+                    $this->deletedItems[(string) $itemId] = true;
+                    $this->itemIssues[(string) $itemId] = 'sudah dihapus di Zoho, dikirim sebagai baris biasa';
+
+                    continue;
+                }
                 if (($item['status'] ?? 'active') !== 'active') {
+                    $this->itemIssues[(string) $itemId] = 'nonaktif di Zoho, diaktifkan sementara';
                     $this->zoho->post('/books/v3/items/'.$itemId.'/active');
                     $reactivated[] = (string) $itemId;
                 }
@@ -357,8 +433,13 @@ class ZohoBooksPush
             if ($itemId === '') {
                 continue;
             }
-            $lines[] = [
-                'item_id' => $itemId,
+            $line = isset($this->deletedItems[$itemId])
+                ? [
+                    'name' => (string) ($item->product?->name ?? 'Item POS'),
+                    'description' => trim('Item sudah dihapus di Zoho. SKU '.($item->product?->sku ?? '-')),
+                ]
+                : ['item_id' => $itemId];
+            $lines[] = $line + [
                 'quantity' => (float) $item->quantity,
                 'rate' => (float) $item->unit_price,
                 'tax_id' => $this->taxId($item),

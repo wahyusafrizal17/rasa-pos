@@ -76,6 +76,13 @@
                     @if ($order->notes)
                         <p class="rounded-xl bg-[#fff8f0] px-4 py-3 text-sm text-[#9a6b2f]">{{ $order->notes }}</p>
                     @endif
+                    @if ($order->zoho_error && ! $order->zoho_payment_id)
+                        <div class="rounded-xl border border-[#f3c9c7] bg-[#fdf1f0] px-4 py-3 text-sm text-[#8a1f1b]">
+                            <p class="font-semibold">Gagal terkirim ke Zoho Books</p>
+                            <p class="mt-1 whitespace-pre-line break-words">{{ $order->zoho_error }}</p>
+                            <p class="mt-2 text-xs text-[#b05a56]">Percobaan terakhir {{ wib($order->zoho_error_at) }}. Kirim ulang lewat tombol "Kirim yang belum terkirim" di halaman Sales Orders.</p>
+                        </div>
+                    @endif
                     @if ($order->status === \App\Enums\OrderStatus::Cancelled)
                         <div class="rounded-xl border border-[#f3c9c7] bg-[#fdf1f0] px-4 py-3 text-sm text-[#8a1f1b]">
                             <p class="font-semibold">Order dibatalkan</p>

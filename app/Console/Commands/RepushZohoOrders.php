@@ -65,7 +65,7 @@ class RepushZohoOrders extends Command
                     $progress['failed']++;
                     $progress['errors'] = array_slice(array_merge($progress['errors'], [
                         ($order?->order_number ?? '#'.$id).': '.$e->getMessage(),
-                    ]), -20);
+                    ]), -100);
                     $this->error(($order?->order_number ?? '#'.$id).': '.$e->getMessage());
                 }
                 Cache::forever(self::PROGRESS, $progress);
