@@ -21,6 +21,9 @@ class ZohoBooksPush
     /** @var array<string, true> item Zoho yang sudah dihapus permanen; dikirim sebagai baris tanpa item_id */
     protected array $deletedItems = [];
 
+    /** @var array<string, string> ID item Zoho lama (sudah dihapus) => ID item baru dengan SKU sama */
+    protected array $replacedItems = [];
+
     /** @var array<string, string> item Zoho bermasalah => keterangan, untuk pesan gagal */
     protected array $itemIssues = [];
 
@@ -42,6 +45,7 @@ class ZohoBooksPush
 
         $order->loadMissing(['items.product', 'outlet', 'payments', 'customer']);
         $this->deletedItems = [];
+        $this->replacedItems = [];
         $this->itemIssues = [];
 
         try {
@@ -94,6 +98,7 @@ class ZohoBooksPush
         $reason = match ($code) {
             2006 => 'item di order ini nonaktif atau sudah dihapus di Zoho',
             1002 => 'item tidak ditemukan di Zoho (sudah dihapus permanen)',
+            36010 => 'baris invoice tidak cocok dengan item paket (kit) di Sales Order',
             24016 => 'jumlah pembayaran POS lebih besar dari sisa tagihan invoice Zoho',
             57 => 'akses ke Zoho ditolak (token/izin)',
             default => $zohoMessage,
@@ -108,7 +113,7 @@ class ZohoBooksPush
             : $names->values();
 
         $text = sprintf('Gagal di tahap %s: %s.', $this->step ?: 'persiapan', $reason);
-        if ($items->isNotEmpty() && in_array($code, [2006, 1002], true)) {
+        if ($items->isNotEmpty() && in_array($code, [2006, 1002, 36010], true)) {
             $text .= ' Item: '.$items->implode('; ').'.';
         } elseif ($items->isNotEmpty()) {
             $text .= ' Item di order: '.$items->implode('; ').'.';
@@ -131,32 +136,38 @@ class ZohoBooksPush
 
             return;
         } catch (Throwable $e) {
-            if ($this->zohoCode($e) !== 2006) {
+            // 2006 item nonaktif/dihapus, 1002 item tidak ada, 36010 baris tidak cocok dengan item kit di SO
+            if (! in_array($this->zohoCode($e), [2006, 1002, 36010], true)) {
                 throw $e;
             }
         }
 
         $reactivated = [];
         try {
-            foreach ($order->items->pluck('product.zoho_item_id')->filter()->unique() as $itemId) {
+            $skus = $order->items->mapWithKeys(fn (OrderItem $item) => [(string) $item->product?->zoho_item_id => (string) $item->product?->sku]);
+            foreach ($skus->keys()->filter() as $itemId) {
                 $this->step = 'Cek item di Zoho';
-                try {
-                    $item = $this->zoho->get('/books/v3/items/'.$itemId)['item'] ?? [];
-                } catch (Throwable $e) {
-                    $this->itemIssues[(string) $itemId] = 'tidak bisa dicek di Zoho';
-                    // item dihapus permanen di Zoho (code 1002): tidak bisa diaktifkan, kirim sebagai baris biasa
-                    if ($this->zohoCode($e) !== 1002) {
-                        throw $e;
-                    }
-                    $this->deletedItems[(string) $itemId] = true;
-                    $this->itemIssues[(string) $itemId] = 'sudah dihapus di Zoho, dikirim sebagai baris biasa';
+                $item = $this->findItem($itemId);
 
-                    continue;
+                if ($item === null) {
+                    // ID lama dihapus; Zoho sering punya item pengganti dengan SKU yang sama
+                    $item = $this->findItemBySku($skus[$itemId]);
+                    if ($item === null) {
+                        $this->deletedItems[$itemId] = true;
+                        $this->itemIssues[$itemId] = 'sudah dihapus di Zoho dan tidak ada item lain dengan SKU sama, dikirim sebagai baris biasa';
+
+                        continue;
+                    }
+                    $this->replacedItems[$itemId] = (string) $item['item_id'];
+                    $this->itemIssues[$itemId] = 'ID lama sudah dihapus di Zoho, dipakai item '.($item['name'] ?? '').' dengan SKU sama';
                 }
+
                 if (($item['status'] ?? 'active') !== 'active') {
-                    $this->itemIssues[(string) $itemId] = 'nonaktif di Zoho, diaktifkan sementara';
-                    $this->zoho->post('/books/v3/items/'.$itemId.'/active');
-                    $reactivated[] = (string) $itemId;
+                    $activeId = (string) ($item['item_id'] ?? $itemId);
+                    $prefix = isset($this->itemIssues[$itemId]) ? $this->itemIssues[$itemId].', ' : '';
+                    $this->itemIssues[$itemId] = $prefix.'nonaktif di Zoho, diaktifkan sementara';
+                    $this->zoho->post('/books/v3/items/'.$activeId.'/active');
+                    $reactivated[] = $activeId;
                 }
             }
 
@@ -170,6 +181,33 @@ class ZohoBooksPush
                 }
             }
         }
+    }
+
+    /** Item Zoho by ID; null kalau sudah dihapus (code 1002). */
+    protected function findItem(string $itemId): ?array
+    {
+        try {
+            return $this->zoho->get('/books/v3/items/'.$itemId)['item'] ?? null;
+        } catch (Throwable $e) {
+            if ($this->zohoCode($e) === 1002) {
+                return null;
+            }
+            $this->itemIssues[$itemId] = 'tidak bisa dicek di Zoho';
+
+            throw $e;
+        }
+    }
+
+    protected function findItemBySku(string $sku): ?array
+    {
+        if (trim($sku) === '') {
+            return null;
+        }
+
+        $items = collect($this->zoho->get('/books/v3/items', ['sku' => $sku])['items'] ?? [])
+            ->filter(fn ($item) => strcasecmp(trim((string) ($item['sku'] ?? '')), trim($sku)) === 0);
+
+        return $items->firstWhere('status', 'active') ?? $items->first();
     }
 
     protected function zohoCode(Throwable $e): ?int
@@ -362,6 +400,11 @@ class ZohoBooksPush
             if (! $soLine) {
                 continue;
             }
+            // invoice wajib memakai item yang sama dengan baris SO-nya (SO bisa memakai item pengganti / kit hasil cocok nama)
+            if (filled($soLine['item_id'] ?? null)) {
+                unset($line['name'], $line['description']);
+                $line = ['item_id' => (string) $soLine['item_id']] + $line;
+            }
             $lines[] = $line + ['salesorder_item_id' => (string) $soLine['line_item_id']];
         }
 
@@ -433,6 +476,7 @@ class ZohoBooksPush
             if ($itemId === '') {
                 continue;
             }
+            $itemId = $this->replacedItems[$itemId] ?? $itemId;
             $line = isset($this->deletedItems[$itemId])
                 ? [
                     'name' => (string) ($item->product?->name ?? 'Item POS'),
