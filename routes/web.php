@@ -93,6 +93,8 @@ Route::middleware(['auth', 'active', 'outlet'])->group(function () {
     Route::post('/orders/zoho-repush', [OrderController::class, 'repushZoho'])->name('orders.zoho-repush');
     Route::get('/orders/zoho-repush/preview', [OrderController::class, 'repushPreview'])->name('orders.zoho-repush.preview');
     Route::get('/orders/{order}', [OrderController::class, 'show'])->name('orders.show');
+    Route::post('/orders/{order}/zoho-push', [OrderController::class, 'pushZoho'])->name('orders.zoho-push');
+    Route::post('/orders/{order}/zoho-resend', [OrderController::class, 'resendZoho'])->name('orders.zoho-resend');
     Route::get('/orders/{order}/status', fn ($order) => redirect()->route('orders.show', $order));
     Route::post('/orders/{order}/status', [OrderController::class, 'status'])->name('orders.status');
 

@@ -206,6 +206,42 @@
                 </div>
             </div>
 
+            @if ($zoho)
+                <div class="card overflow-hidden">
+                    <div class="card-header">
+                        <div>
+                            <h5 class="card-header-title">Zoho Books</h5>
+                            <p class="card-header-subtitle">Status pengiriman order ini</p>
+                        </div>
+                    </div>
+                    <div class="space-y-3 px-6 pb-6 text-sm">
+                        @foreach (['Sales Order' => $order->zoho_salesorder_id, 'Invoice' => $order->zoho_invoice_id, 'Pembayaran' => $order->zoho_payment_id] as $label => $zohoId)
+                            <div class="flex items-center justify-between text-muted">
+                                <span>{{ $label }}</span>
+                                <x-status :value="$zohoId ? 'green' : 'gray'">{{ $zohoId ? 'Terkirim' : 'Belum' }}</x-status>
+                            </div>
+                        @endforeach
+                        @if ($zoho['pending'])
+                            <form method="POST" action="{{ route('orders.zoho-push', $order) }}" data-zoho-confirm="push" data-order="{{ $order->order_number }}">
+                                @csrf
+                                <button type="submit" class="btn-add w-full" @disabled($zoho['busy'])>Kirim ke Zoho</button>
+                            </form>
+                            @if ($zoho['busy'])
+                                <p class="text-xs text-muted">Push ulang massal sedang berjalan, tunggu selesai.</p>
+                            @else
+                                <p class="text-xs text-muted">Melanjutkan tahap yang belum terkirim, tidak membuat dokumen dobel.</p>
+                            @endif
+                        @elseif ($zoho['pushable'])
+                            <form method="POST" action="{{ route('orders.zoho-resend', $order) }}" data-zoho-confirm="resend" data-order="{{ $order->order_number }}">
+                                @csrf
+                                <button type="submit" class="btn-ghost w-full" @disabled($zoho['busy'])>Kirim ulang ke Zoho</button>
+                            </form>
+                            <p class="text-xs text-muted">Dokumen lama di Zoho dihapus lalu dibuat ulang dari data POS terbaru, jadi tidak dobel.</p>
+                        @endif
+                    </div>
+                </div>
+            @endif
+
             <div class="space-y-2">
                 <p class="stat-kicker px-1">Invoice</p>
                 @if ($order->payment_status === \App\Enums\PaymentStatus::Paid)
@@ -228,8 +264,9 @@
     </div>
 @endsection
 
+@include('orders.partials.zoho-confirm')
+
 @push('scripts')
-    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
     <script>
         document.getElementById('cancel-order-btn')?.addEventListener('click', async () => {
             const { value, isConfirmed } = await Swal.fire({

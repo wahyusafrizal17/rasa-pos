@@ -54,6 +54,27 @@ class ZohoClient
         return $payload;
     }
 
+    public function delete(string $path): array
+    {
+        if (! app()->runningUnitTests()) {
+            usleep(650000); // ponytail: Zoho ~100 req/min; drop if they raise the cap
+        }
+
+        $response = Http::withToken($this->token(), 'Zoho-oauthtoken')
+            ->acceptJson()
+            ->timeout(30)
+            ->retry(5, 2000, fn ($e) => method_exists($e, 'response') && $e->response?->status() === 429)
+            ->withQueryParameters(['organization_id' => config('zoho.organization_id')])
+            ->delete(rtrim((string) config('zoho.base_url'), '/').$path);
+
+        $payload = $response->json() ?? [];
+        if (! $response->successful() || (int) ($payload['code'] ?? 1) !== 0) {
+            throw new RuntimeException($payload['message'] ?? 'Zoho request failed: '.$path);
+        }
+
+        return $payload;
+    }
+
     public function put(string $path, array $body): array
     {
         if (! app()->runningUnitTests()) {

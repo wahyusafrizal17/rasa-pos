@@ -283,6 +283,57 @@ class ZohoBooksPush
                 ->orWhere(fn ($q) => $q->where('payment_status', PaymentStatus::Paid)->where('is_compliment', false)));
     }
 
+    /** Order ini termasuk yang dikirim ke Zoho (lunas/sebagian/belum bayar, bukan draft/held/batal). */
+    public function isPushable(Order $order): bool
+    {
+        return $this->pushableQuery(['payment_status' => 'all'])->whereKey($order->getKey())->exists();
+    }
+
+    /**
+     * Kirim ulang: hapus Pembayaran, Invoice, dan Sales Order lama order ini di Zoho, lalu buat lagi dari data POS terbaru.
+     * Tiap dokumen yang berhasil dihapus langsung dilupakan, jadi kalau berhenti di tengah, kirim berikutnya tetap tidak dobel.
+     */
+    public function resend(Order $order): void
+    {
+        if (! $this->isPushable($order)) {
+            throw new RuntimeException('Order '.$order->order_number.' tidak termasuk order yang dikirim ke Zoho.');
+        }
+
+        foreach ([
+            'zoho_payment_id' => ['/books/v3/customerpayments/', 'Pembayaran'],
+            'zoho_invoice_id' => ['/books/v3/invoices/', 'Invoice'],
+            'zoho_salesorder_id' => ['/books/v3/salesorders/', 'Sales Order'],
+        ] as $field => [$path, $label]) {
+            $zohoId = (string) $order->{$field};
+            if ($zohoId === '') {
+                continue;
+            }
+
+            try {
+                $this->zoho->delete($path.$zohoId);
+            } catch (Throwable $e) {
+                $status = $e instanceof RequestException ? $e->response->status() : null;
+                if ($status !== 404) { // 404: sudah dihapus manual di Zoho, cukup dilupakan
+                    $zohoMessage = $e instanceof RequestException ? (string) ($e->response->json('message') ?? $e->getMessage()) : $e->getMessage();
+                    $message = sprintf('Gagal kirim ulang: %s lama di Zoho tidak bisa dihapus (%s). Belum ada dokumen baru yang dibuat.', $label, $zohoMessage);
+                    $order->forceFill(['zoho_error' => $message, 'zoho_error_at' => now()])->saveQuietly();
+
+                    throw new RuntimeException($message, 0, $e);
+                }
+            }
+
+            $order->forceFill([$field => null])->saveQuietly();
+        }
+
+        $this->push($order->fresh(), true);
+    }
+
+    /** Order ini boleh dan masih perlu dikirim (atau dilanjutkan) ke Zoho. */
+    public function isPending(Order $order): bool
+    {
+        return $this->pendingQuery(['payment_status' => 'all'])->whereKey($order->getKey())->exists();
+    }
+
     /**
      * Lupakan ID Zoho supaya order dikirim ulang dari awal (setelah data di Zoho dibersihkan).
      * ID kontak customer selalu direset: kontak dicari lagi by name, jadi aman untuk filter apa pun.

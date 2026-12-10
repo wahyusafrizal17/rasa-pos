@@ -56,6 +56,56 @@ class OrderController extends Controller
             : 'Pengiriman order yang belum terkirim ke Zoho dimulai.');
     }
 
+    /** Kirim satu order ke Zoho sekarang (melanjutkan tahap yang belum ada, tidak membuat dobel). */
+    public function pushZoho(Request $request, Order $order, ZohoBooksPush $push): RedirectResponse
+    {
+        abort_unless($request->user()->hasPermission('settings.manage'), 403);
+
+        if (! $push->isPending($order)) {
+            return back()->with('success', 'Order '.$order->order_number.' sudah terkirim lengkap ke Zoho atau belum bisa dikirim.');
+        }
+
+        return $this->runZohoPush($request, $order, fn () => $push->push($order, true), 'berhasil dikirim ke Zoho.');
+    }
+
+    /** Kirim ulang order yang sudah terkirim: dokumen lama di Zoho dihapus lalu dibuat lagi dari data POS terbaru. */
+    public function resendZoho(Request $request, Order $order, ZohoBooksPush $push): RedirectResponse
+    {
+        abort_unless($request->user()->hasPermission('settings.manage'), 403);
+
+        if (! $push->isPushable($order)) {
+            return back()->with('error', 'Order '.$order->order_number.' tidak termasuk order yang dikirim ke Zoho.');
+        }
+
+        return $this->runZohoPush($request, $order, fn () => $push->resend($order), 'berhasil dikirim ulang ke Zoho. Dokumen lama sudah diganti.');
+    }
+
+    protected function runZohoPush(Request $request, Order $order, callable $send, string $success): RedirectResponse
+    {
+        if (! $this->repushIdle()) {
+            return back()->with('error', 'Push ulang massal ke Zoho sedang berjalan. Tunggu selesai lalu coba lagi.');
+        }
+
+        $lock = Cache::lock('zoho-push-order-'.$order->getKey(), 300);
+        if (! $lock->get()) {
+            return back()->with('error', 'Order '.$order->order_number.' sedang dikirim ke Zoho.');
+        }
+
+        try {
+            $send();
+        } catch (\Throwable $e) {
+            report($e);
+
+            return back()->with('error', $order->order_number.': '.$e->getMessage());
+        } finally {
+            $lock->release();
+        }
+
+        Log::info('Zoho push single order', ['order' => $order->order_number, 'route' => $request->route()?->getName(), 'user_id' => $request->user()->id]);
+
+        return back()->with('success', 'Order '.$order->order_number.' '.$success);
+    }
+
     /** Jumlah order yang akan dikirim ulang untuk filter di modal. */
     public function repushPreview(Request $request, ZohoBooksPush $push): JsonResponse
     {
@@ -147,6 +197,11 @@ class OrderController extends Controller
                 'pending' => app(ZohoBooksPush::class)->pendingQuery()->count(),
                 'running' => ! $this->repushIdle(),
                 'progress' => Cache::get(RepushZohoOrders::PROGRESS),
+                // order di halaman ini yang masih bisa dikirim satu per satu
+                'pendingIds' => app(ZohoBooksPush::class)->pendingQuery(['payment_status' => 'all'])
+                    ->whereKey($orders->pluck('id'))->pluck('id')->flip(),
+                'pushableIds' => app(ZohoBooksPush::class)->pushableQuery(['payment_status' => 'all'])
+                    ->whereKey($orders->pluck('id'))->pluck('id')->flip(),
             ] : null,
         ]);
     }
@@ -171,9 +226,16 @@ class OrderController extends Controller
             ? $order->histories()->with('user')->where('to_status', OrderStatus::Cancelled->value)->latest('id')->first()
             : null;
 
+        $canPushZoho = auth()->user()->hasPermission('settings.manage');
+
         return view('orders.show', [
             'order' => $order,
             'cancelledBy' => $cancellation?->user,
+            'zoho' => $canPushZoho ? [
+                'pending' => app(ZohoBooksPush::class)->isPending($order),
+                'pushable' => app(ZohoBooksPush::class)->isPushable($order),
+                'busy' => ! $this->repushIdle(),
+            ] : null,
         ]);
     }
 
